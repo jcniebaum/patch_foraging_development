@@ -1,0 +1,1036 @@
+---
+title: "foraging_tdcs_results_figures"
+output: html_document 
+date: 10/19/22
+author: Laura Bustamante
+---
+# FIGURES FOR FORAGING TDCS RESULTS
+
+This file contains code used to generate the figures in the effort foraging task.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(data.table) 
+library(readr) 
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(magrittr)
+library(cowplot)
+library(lmerTest)
+library(bayesplot)
+```
+
+## RAW FORAGING BEHAVIOR FIGURES 
+- Overall thresholds bar plot
+- Individual differences in overall thresholds histogram
+- Group change thresholds bar plot
+- Individual differences in change exit thresholds histograms
+- Number of stay and exit trials per participant 
+
+- frame in terms of questions I'm answering 
+### FORAGING STATISTICS:
+-Mixed effects regression for the change in thresholds
+
+```{r,echo=FALSE, include=FALSE}
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+
+choiceDataFiles <- list.files(pattern="*_main_foraging.csv")
+#make choiceData_full for all choice trials from all experiments
+for (i in 1:length(choiceDataFiles)){
+  tmpchoiceData <- readr::read_csv(choiceDataFiles[i], na = 'NaN') %>%
+    mutate(subj_ID = as.character(subj_ID))
+  if ("date" %in% names(tmpchoiceData)){
+    tmpchoiceData <- tmpchoiceData %>%
+      select(-date)
+  }
+  if(!("timestamp_end" %in% names(tmpchoiceData))){
+     tmpchoiceData <- tmpchoiceData %>%
+    mutate(timestamp_end = NA)
+  } else { 
+     tmpchoiceData <- tmpchoiceData %>%
+    mutate(timestamp_end = as.numeric(timestamp_end),
+           timestamp_start = as.numeric(timestamp_start),
+           experiment_time = as.numeric(experiment_time),
+           depletion = as.numeric(depletion),
+           travel_duration = as.numeric(travel_duration),
+           rt = as.numeric(rt))
+    }
+  # stack datasets
+  if (!is.numeric(tmpchoiceData$prolific_ID) & 
+      !("n-back" %in% tmpchoiceData$travel_task)){
+      if (i > 1) {choiceData_full <- bind_rows(choiceData_full, tmpchoiceData)}
+      else {choiceData_full <- tmpchoiceData}
+  }
+}
+
+choiceData_pre_exclude <- choiceData_full %>%
+  filter(trial_type == "foraging", #) %>% 
+         round > 0) %>% #, BUT THIS GOT RID OF MISSING TRIALS I THINK 
+         # rt != "None") %>% # rt None were error duplicate saves
+  mutate(depletion = as.numeric(depletion),
+         depletion = ifelse(depletion == "null", 
+                            NA, 
+                            depletion),
+         apples_on = as.numeric(apples_on),
+         rt = as.numeric(rt),
+         last_round = lag(round),
+         last_decision = lag(decision),
+         last_experiment_time = lag(experiment_time),
+         last_timestamp_start = lag(timestamp_start),
+         last_timestamp_end = lag(timestamp_end),
+         timestamp_end_start_diff = (timestamp_start - last_timestamp_end)/1000,
+         experiment_time_diff = (experiment_time - last_experiment_time)/1000,
+         timestamp_start_diff = (timestamp_start - last_timestamp_start)/1000,
+         apples_on_timestamp_start_diff = (apples_on - timestamp_start)/1000,
+         next_timestamp_start = lead(timestamp_start),
+         apples_on_next_timestamp_start_diff = (timestamp_start - apples_on)/1000,
+         reward = as.numeric(reward),
+         # reward = ifelse(decision == "exit", 0, reward),
+         last_reward = lag(reward), #offset +1 to see reward on last trial before exit
+         second_last_reward = lag(last_reward), #offset +2 to see reward on second to last trial before exit
+         depletion_rate_mean = 0.88,
+         # multiply last two rewards seen by depletion rate
+         expectedReward = ((last_reward+second_last_reward)/2)*depletion_rate_mean,    
+         # unless second to last was zero, then only use last. 
+         expectedReward = ifelse(second_last_reward == 0, 
+                                 last_reward*depletion_rate_mean, expectedReward),
+         expectedReward_log = log(expectedReward),
+         expectedReward_log = ifelse(expectedReward == 0, log(0.5), 
+                                     expectedReward_log),
+         effort_level = as.factor(effort_level),
+         travelTask = as.factor(travel_task),
+         travel_task = ifelse(travel_task == "MSIT", 
+                             "msit", "bp"),
+         subject_id = as.factor(subj_ID),
+         n_harvest_periods = mean(round_duration*2)/(1000*2))
+
+# choiceData_pre_exclude <- choiceData_pre_exclude_1 %>% 
+#     mutate(overall_round = round) %>% # could be 1-8 for this study
+#   mutate(effort_level = as.character(effort_level)) %>%
+#   mutate(effort_level = ifelse(travel_task == "msit" & 
+#                                MSIT_trial_type == "mismatching",
+#                                "high",
+#                                effort_level),
+#          isMatching = ifelse(effort_level == "low" & travel_task == "msit", 1, NA),
+#          isMatching = ifelse(effort_level == "high" & travel_task == "msit", 0, isMatching)) 
+
+# Mario make a session variable based on subject IDs
+n_trials <- choiceData_pre_exclude %>% 
+  group_by(subject_id,
+           MSIT_trial_type,
+           effort_level,
+           travel_task, 
+           overall_round) %>%
+  tally()
+# round_duration was in msec, so divide by 1000
+# each participant did each round type twice so *2
+# harvest period was 2 sec, so divide by 2 
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+# write_csv(choiceData_pre_exclude, "tdcs_choiceData_pre_exclude_11_11_22.csv")
+```
+
+
+```{r, echo=FALSE,include=FALSE}
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+
+MSITDataFiles <- list.files(pattern="*_MSIT.csv")
+
+#make MSITData_full for all MSIT trials from all experiments
+for (i in 1:round(length(MSITDataFiles))){
+# for (i in 1:round(length(MSITDataFiles)/2)){
+# for (i in (round(length(MSITDataFiles)/2)+1):length(MSITDataFiles)){
+  tmpMSITData <- readr::read_csv(MSITDataFiles[i], na = 'NaN')
+  if ("date" %in% names(tmpMSITData)){
+    tmpMSITData <- tmpMSITData %>%
+      select(-date) # TEMPORARY FIX
+  }
+  if(!("timestamp_end" %in% names(tmpMSITData))){
+     tmpMSITData <- tmpMSITData %>%
+    mutate(timestamp_end = NA)
+  } else { 
+     tmpMSITData <- tmpMSITData %>%
+    mutate(timestamp_end = as.numeric(timestamp_end))
+    }
+  # stack datasets
+  if (!is.numeric(tmpMSITData$prolific_ID) & 
+      !("n-back" %in% tmpMSITData$travel_task)){
+      if (i > 1) {MSITData_full <- bind_rows(MSITData_full, tmpMSITData)}
+      # if (i > round(length(MSITDataFiles)+1)) {MSITData_full <- bind_rows(MSITData_full, tmpMSITData)}
+      else {MSITData_full <- tmpMSITData}
+  }
+}
+
+MSITData_pre_exclude <- MSITData_full %>%
+  filter(round > 0,
+         MSIT_trial_type != "") %>%
+  mutate(rt = as.numeric(rt),
+         subject_id = prolific_ID)
+
+MSIT_trial_nums <- MSITData_pre_exclude %>%
+  group_by(MSIT_trial_type) %>%
+  tally()
+# to do notes 
+# for the MSIT attention circle lets restart the counter to zero after a circle is displayed
+# should overall round be NA here? 
+
+```
+
+
+```{r fix_effort_level_label}
+# fix for first 34 subjects who has mislabelled effort_level
+MSITData_effort_levels <- MSITData_pre_exclude %>%
+    mutate(overall_round = if_else(first_travel_task == "button-pressing", 
+                                   round + 4, 
+                                   round)) %>%
+  group_by(subject_id,
+           overall_round,
+           MSIT_trial_type) %>%
+  summarise(acc = mean(correct)) %>%
+  select(-acc)
+# might want to double check that the reassignment works well with new data too 
+
+```
+
+
+```{r load_data}
+
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+# choiceData_Prolific <- read_csv("choiceData_foragingProlific_11_01_21.csv")
+choiceData_Prolific <- read_csv("tdcs_choiceData_pre_exclude_11_11_22.csv")
+
+
+# MSITData <- read_csv("MSITData_foragingProlific_11_01_21.csv")
+# MSIT_TrainingData <- read_csv("MSIT_training_data_foragingProlific_03_07_22.csv")
+
+```
+
+```{r bonus_total_reward}
+
+applePrice_Prolific <- 0.009 # how many cents is each apple worth
+# 2/25/22 the result this way doesnt match my writeup, I think its because the total_harvested variable was weird in these files. 
+bonus_Prolific <- choiceData_Prolific %>%
+  group_by(subject_id) %>%
+  summarise(total_harvested = max(total_harvested)) %>%
+  mutate(bonus = (total_harvested*applePrice_Prolific)/100) # go from cents to dollars
+mean_bonus_Prolific <- mean(bonus_Prolific$bonus, na.rm=TRUE) %T>% print()
+sd_bonus_Prolific <- sd(bonus_Prolific$bonus, na.rm=TRUE) %T>% print()
+max_bonus_Prolific <- max(bonus_Prolific$bonus, na.rm=TRUE) %T>% print()
+min_bonus_Prolific <- min(bonus_Prolific$bonus, na.rm=TRUE) %T>% print()
+
+```
+
+```{r overall_threshold_sonaRemote_Prolific_compare}
+# goal: say that thresholds are on average higher in the Prolific experiment as predicted due to travel time 
+exit_thresholds_Prolific <- choiceData_Prolific %>%
+  filter(decision == "exit") %>%
+  dplyr::select(expectedReward,
+                expectedReward_log, 
+                subject_type,
+                subject_id)
+```
+
+
+```{r figure_overall_thresholds_group}
+
+threshold_by_effort_type_subj_Prolific <- choiceData_Prolific %>% 
+  filter(decision == "exit") %>%
+  group_by(effort_level, travel_task, subject_id) %>%
+  summarise(Threshold = mean(expectedReward, na.rm = TRUE),
+            Threshold_sd = sd(expectedReward, na.rm = TRUE))
+
+threshold_by_effort_type_Prolific <- threshold_by_effort_type_subj_Prolific %>% 
+  summarise(threshold = mean(Threshold, na.rm = TRUE),
+            nsubj = n(),
+            threshold_sem = sd(Threshold, na.rm = TRUE)/sqrt(nsubj)) %>%
+  mutate(threshold_sem = ifelse(is.na(threshold_sem), 0, threshold_sem),
+         block_str = case_when(effort_level == "low" & travel_task == "msit" ~ 
+                                 "MSIT Congruent",
+                               effort_level == "high" & travel_task == "msit" ~ 
+                                 "MSIT Interference",
+                               effort_level == "low" & travel_task == "bp" ~ 
+                                 "Smaller presses",
+                               effort_level == "high" & travel_task == "bp" ~ 
+                                 "Larger presses"),
+         block_str = factor(block_str,
+                            levels = c("MSIT Congruent",
+                                       "MSIT Interference",
+                                       "Smaller presses",
+                                       "Larger presses")),
+         experiment = "Prolific")
+
+p_threshold_Prolific <- ggplot(data = threshold_by_effort_type_Prolific) + 
+  geom_bar(aes(x = block_str, 
+               y = threshold),
+           stat = "identity", 
+           position = position_dodge(), 
+           width = 0.6,
+           size = 2) +   
+  scale_fill_manual(values=c("grey30",
+                             "grey50")) + 
+      geom_errorbar(aes(x = block_str, 
+                      ymax = threshold + threshold_sem, 
+                      ymin = threshold - threshold_sem), 
+                      width = 0, 
+                      size = 1, 
+                      position = position_dodge(width=0.1), 
+                      color = "black") + 
+  labs(title = "Prolific",
+       y = "Mean exit threshold (apples)",
+       fill = "Effort level") + 
+  theme(text=element_text(size = 14,
+                          family = "Times New Roman"),
+        axis.text.y = element_text(size = 14),
+        axis.text.x = element_text(size = 12,
+                                   angle = 45,
+                                   vjust = 1,
+                                   hjust = 1.1),
+        axis.title = element_blank(),
+        legend.position = "none") + 
+  scale_y_continuous(breaks = scales::breaks_pretty())
+
+ggdraw() +
+  draw_plot(p_threshold_Prolific, x = 0, y = 0, width = 1, height = 1)
+# TO DO would be cool to add the optimal solution with respect to reward and time 
+```
+
+```{r figure_overall_threshold_participant}
+ 
+lmer_threshold_allcond_subj_prolific <- lmer('expectedReward ~ 1 + (1 | subject_id)',
+                                               data = choiceData_Prolific %>%
+  filter(decision == "exit"))
+
+exit_threshold_subj_Prolific <- ranef(lmer_threshold_allcond_subj_prolific)$subject_id %>%
+  mutate(subject_id = row.names(.)) %>%
+  rename(threshold_subj = "(Intercept)") %>%
+  mutate(Threshold = threshold_subj + fixef(lmer_threshold_allcond_subj_prolific))
+
+# exit_threshold_subj_Prolific <- threshold_by_effort_type_subj_Prolific %>%
+#   mutate(block_str = case_when(effort_level == "low" & 
+#                                  travel_task == "msit" ~ 
+#                                  "MSIT Congruent",
+#                                effort_level == "high" & 
+#                                  travel_task == "msit" ~ 
+#                                  "MSIT Interference",
+#                                effort_level == "low" & 
+#                                  travel_task == "bp" ~ 
+#                                  "Smaller presses",
+#                                effort_level == "high" & 
+#                                  travel_task == "bp" ~ 
+#                                  "Larger presses"),
+#          block_str = factor(block_str,
+#                             levels = c("MSIT Congruent",
+#                                        "MSIT Interference",
+#                                        "Smaller presses",
+#                                        "Larger presses")))
+threshold_subj_max <- max(max(exit_threshold_subj_Prolific$Threshold))
+
+p_exit_threshold_Prolific <- ggplot(data = exit_threshold_subj_Prolific) + 
+  geom_histogram(aes(Threshold),
+                 binwidth = 0.25) + 
+  # facet_wrap(~ block_str,
+  #            ncol = 1) + 
+  labs(y = "Number of Participants",
+       x = "Overall threshold (apples)") + 
+  scale_y_continuous(breaks = scales::breaks_pretty(n = 3)) + 
+  scale_x_continuous(limits = c(0,
+                                threshold_subj_max),
+                     breaks = scales::breaks_pretty()) + 
+  theme(text=element_text(size = 14,
+                          family = "Times New Roman"),
+        axis.text = element_text(size = 14)) + 
+  geom_vline(aes(xintercept = 6.78),
+             linetype = "dashed")
+
+ggdraw() +
+  draw_plot(p_exit_threshold_Prolific, 
+            x = 0,
+            y = 0, 
+            width = 1, 
+            height = 1)
+# TO DO add group mean to the plot 
+```
+
+```{r figure_change_threshold_participant}
+# Mario 
+change_exit_threshold_subj_Prolific <- choiceData_Prolific %>%
+  filter(decision == "exit") %>%
+  group_by(subject_id, travel_task, effort_level) %>% # ON/OFF tDCS 
+  summarise(exit_threshold = mean(expectedReward, na.rm = TRUE)) %>%
+  pivot_wider(names_from = c("travel_task",
+                             "effort_level"),
+              values_from = c("exit_threshold")) %>%
+  mutate(change_exit_msit = msit_high - msit_low) %>%
+  ungroup() %>%
+  select(subject_id, 
+         change_exit_msit) %>%
+  pivot_longer(-subject_id) %>%
+  mutate(effort_type = "Cognitive (MSIT)")
+
+# paired t-test by participant or regression 
+
+change_exit_threshold_min <- min(change_exit_threshold_subj_Prolific$value)
+change_exit_threshold_max <- max(change_exit_threshold_subj_Prolific$value)
+
+p_change_exit_threshold_Prolific <- ggplot(data = change_exit_threshold_subj_Prolific) + 
+  geom_histogram(aes(value),
+                 binwidth = 0.25) + 
+  facet_wrap(~ effort_type,
+             ncol = 1) + 
+  labs(title = "Prolific",
+       # x = " ") + 
+       x = "Change exit threshold (High - low effort)") +
+  scale_y_continuous(breaks = scales::breaks_pretty()) + 
+  scale_x_continuous(limits = c(change_exit_threshold_min,
+                                change_exit_threshold_max),
+                     breaks = scales::breaks_pretty()) + 
+  theme(text=element_text(size = 14,
+                          family = "Times New Roman"),
+        axis.text = element_text(size = 14),
+        axis.title.y = element_blank()) + 
+  geom_vline(xintercept = 0)
+
+ggdraw() +
+  draw_plot(p_change_exit_threshold_Prolific, 
+            x = 0, 
+            y = 0, 
+            width = 1, 
+            height = 1)
+```
+
+```{r figure_change_threshold_group}
+nsubj_Prolific <- length(unique(choiceData_Prolific$subject_id))
+ 
+change_exit_threshold_group_Prolific <- change_exit_threshold_subj_Prolific %>%
+  group_by(effort_type) %>%
+  summarise(change_threshold_group_mean = mean(value),
+            change_threshold_group_sem = sd(value)/sqrt(nsubj_Prolific))
+
+change_threshold_group_min <- min(change_exit_threshold_group_Prolific$change_threshold_group_mean - 
+                         change_exit_threshold_group_Prolific$change_threshold_group_sem)
+
+p_change_threshold_group_Prolific <- ggplot(data = change_exit_threshold_group_Prolific, 
+       aes(y = change_threshold_group_mean, x = effort_type)) + 
+  geom_bar(stat = "identity", position = position_dodge(width=0.9)) +
+  labs(title = "Prolific",
+       y = "Change exit threshold (high - low effort, apples)") + 
+    geom_errorbar(aes(ymax = change_threshold_group_mean + change_threshold_group_sem, 
+                    ymin= change_threshold_group_mean - change_threshold_group_sem), 
+                  width = 0, 
+                  size = 1, 
+                  position = position_dodge(width=0.9), 
+                  color = "grey20") + 
+  geom_hline(yintercept = 0, 
+             color = "black") + 
+  scale_y_continuous(limits = c(change_threshold_group_min, 0),
+                     breaks = scales::breaks_pretty()) + 
+  theme(text = element_text(size = 14,
+                            family = "Times New Roman"),
+        axis.text = element_text(size = 14),
+        # axis.title.y = element_blank(),
+        axis.title.x = element_blank())
+
+ggdraw() +
+  draw_plot(p_change_threshold_group_Prolific, 
+            x = 0, 
+            y = 0,
+            width = 1, 
+            height = 1) 
+```
+
+```{r statistic_change_threshold}
+# Prolific
+exit_lmer_Prolific <- lmerTest::lmer(expectedReward_log ~ 0 + isMatching + isMismatching + (0 + isMatching + isMismatching |
+                                                    subject_id), 
+                                     data = choiceData_Prolific %>%
+                                                 mutate(isMatching = ifelse(effort_level == "low" & 
+                                                                         travel_task == "msit",
+                                                                         1, 0),
+                                                        isMismatching = ifelse(effort_level == "high" & 
+                                                                         travel_task == "msit",
+                                                                         1, 0)) %>%
+                                       filter(decision == "exit"))
+summary(exit_lmer_Prolific)
+MSIT_contrast <- c(-1, 1)
+lmerTest::contestMD(exit_lmer_Prolific, MSIT_contrast)
+MSIT_diff_Prolific <- sum(exp(fixef(exit_lmer_Prolific))*MSIT_contrast)
+print(MSIT_diff_Prolific)
+```
+
+```{r figure_num_stay_exit}
+# TODO can add CCNP but not needed for presentation 
+
+# Number stay choices 
+
+num_stay_exit_Prolific <- choiceData_Prolific %>%
+  filter(!is.na(decision),
+         decision != "null") %>%
+  group_by(subject_id, travel_task, effort_level, decision) %>%
+  tally()
+
+p_num_stay_exit_Prolific <- ggplot(data = num_stay_exit_Prolific) + 
+  geom_histogram(aes(n),
+                 bins = 45) + 
+  facet_wrap(~ decision,
+             scales = "free",
+             ncol = 1) + 
+  labs(title = "Prolific",
+       y = "Number of participants",
+       x = "Number of stay and exit choices by participant per condition")
+
+ggdraw() +
+  draw_plot(p_num_stay_exit_Prolific, x = 0, y = 0, width = 1, height = 1)
+
+# TO DO get these bins better looking, maybe make p1 be exit and p2 stay 
+```
+
+## FORAGING TRAVEL TASK BEHAVIOR FIGURES 
+
+- N-Back accuracy and reaction times - should this be pre- or post-exclusion?
+- MSIT accuracy and reaction times - should this be pre- or post-exclusion?
+- Percent of required button presses uncompleted - should this be pre- or post-exclusion?
+
+```{r figure_MSIT_performance}
+# setwd("/Volumes/GoogleDrive/Shared drives/foraging_project/foraging_remote_studies/foraging_prolific/")
+# 
+# MSITData <- read_csv("MSITData_foragingProlific_11_01_21.csv")
+MSIT_Training_performance <- MSIT_TrainingData %>%
+  group_by(MSIT_trial_type, prolific_ID) %>%
+  summarise(accuracy = mean(correct, na.rm = TRUE),
+            reaction_time = mean(rt, na.rm = TRUE)) %>%
+  mutate(MSIT_trial_type_str = case_when(MSIT_trial_type == "matching" ~ "Congruent trials",
+                                       MSIT_trial_type == "mismatching" ~ "Interference trials"))
+
+p_accuracy_training <- ggplot(data = MSIT_Training_performance) + 
+geom_histogram(aes(accuracy),
+               position = "identity",
+               binwidth = 0.025) + 
+facet_wrap(~ MSIT_trial_type_str,
+           ncol = 1) + 
+labs(y = "Number of participants",
+     x = "MSIT Training Accuracy") + 
+scale_y_continuous(breaks = scales::breaks_pretty()) + 
+scale_x_continuous(breaks = scales::breaks_pretty()) + 
+theme(text=element_text(size = 14,
+                        family = "Times New Roman"),
+      axis.text = element_text(size = 14)) 
+
+MSIT_performance <- MSITData %>%
+  group_by(subject_id,
+           MSIT_trial_type) %>%
+  summarise(accuracy = mean(correct, na.rm = TRUE),
+            reaction_time = mean(rt, na.rm = TRUE)) %>%
+  mutate(MSIT_trial_type_str = case_when(MSIT_trial_type == "matching" ~ "Congruent trials",
+                                       MSIT_trial_type == "mismatching" ~ "Interference trials"))
+
+p_accuracy <- ggplot(data = MSIT_performance) + 
+  geom_histogram(aes(accuracy),
+                 position = "identity",
+                 binwidth = 0.025) + 
+  facet_wrap(~ MSIT_trial_type_str,
+             ncol = 1) + 
+  labs(y = "Number of participants",
+       x = "MSIT Accuracy") + 
+  scale_y_continuous(breaks = scales::breaks_pretty()) + 
+  scale_x_continuous(breaks = scales::breaks_pretty()) + 
+  theme(text=element_text(size = 14,
+                          family = "Times New Roman"),
+        axis.text = element_text(size = 14)) 
+
+p_rt <- ggplot(data = MSIT_performance) + 
+  geom_histogram(aes(reaction_time),
+                 position = "identity",
+                 binwidth = 15) + 
+  facet_wrap(~ MSIT_trial_type_str,
+             ncol = 1) + 
+  labs(x = "MSIT Reaction Time (ms)") + 
+  scale_y_continuous(breaks = scales::breaks_pretty()) + 
+  scale_x_continuous(breaks = scales::breaks_pretty()) + 
+  theme(text=element_text(size = 14,
+                          family = "Times New Roman"),
+        axis.text = element_text(size = 14),
+        axis.title.y = element_blank())
+
+ggdraw() +
+  draw_plot(p_accuracy, 
+            x = 0, 
+            y = 0, 
+            width = .5,
+            height = 1) +
+  draw_plot(p_rt, 
+            x = 0.5, 
+            y = 0, 
+            width = .5,
+            height = 1)
+```
+
+## STAN RESULTS FIGURES 
+
+### Figures are: 
+
+- Group posteriors 
+- Cognitive and physical correlation STAN
+- Individual differences histogram
+- Individual differences scatter plot 
+
+Ideas; visualize the correlation matrix
+Trace plots? 
+
+```{r load_stan_results}
+setwd('~/Google Drive/Shared drives/foraging_project/STAN_model/foraging_sonaremote_cmdstan')
+# this final model was the file: 
+# fit_stan_sonaremote_model_efficent_nocovar_10_25_21.stan
+# had priors: 
+#   vector[5] tau_prior_OM = [0.5,40,30,40,30]';
+# 	vector[5] beta_prior_OM = [0,0,0,0,0]';
+
+setwd('~/Google Drive/Shared drives/foraging_project/STAN_model/foraging_prolific_cmdstan')
+choiceData_stan_prolific <-read_csv("foraging_prolific_stan_data_11_01_21.csv")
+cost_travel_stan_fit_prolific <- fread("cmdstan_samples_allsubs_10_25_21.tsv.gz") %>%
+  # Using bayesplot package requires that you have a column 'Chain'
+  mutate(rownum = row_number(),
+         Chain = case_when(rownum > 0 & rownum <= 1000 ~ 1,
+                           rownum > 1000 & rownum <= 2000 ~ 2,
+                           rownum > 2000 & rownum <= 3000 ~ 3,
+                           rownum > 3000 & rownum <= 4000 ~ 4))
+cost_travel_fit_vars_prolific  <- c("inv_temp",
+                                    "cost_matching",
+                                    "cost_mismatching",
+                                    "cost_small",
+                                    "cost_large")
+cost_travel_fit_vars_titles_prolific  <- c("Inverse Tempurature",
+                                      "Cognitive Low Effort Travel Cost",
+                                      "Cognitive Effort Cost",
+                                      "Physical Low Effort Travel Cost",
+                                      "Physical Effort Cost")
+
+```
+
+```{r figure_group_posteriors}
+cost_travel_stan_fit_group_prolific <- cost_travel_stan_fit_prolific %>%
+    select(contains("beta_ms[")) %>% 
+    pivot_longer(everything(),
+                 names_to = "params", 
+                 values_to = "params_val") %>%
+    mutate(param_name = case_when(params == "beta_ms[1]" ~ cost_travel_fit_vars_titles_prolific[1], 
+                                  params == "beta_ms[2]" ~ cost_travel_fit_vars_titles_prolific[2], 
+                                  params == "beta_ms[3]" ~ cost_travel_fit_vars_titles_prolific[3], 
+                                  params == "beta_ms[4]" ~ cost_travel_fit_vars_titles_prolific[4], 
+                                  params == "beta_ms[5]" ~ cost_travel_fit_vars_titles_prolific[5]))
+
+cost_travel_stan_group_prolific <- cost_travel_stan_fit_group_prolific %>%
+  ungroup() %>%
+  group_by(param_name) %>%
+  summarise(mean = mean(params_val),
+            lower = quantile(params_val, c(0.025,0.975))[1],
+            upper = quantile(params_val, c(0.025, 0.975))[2])
+
+library(HDInterval)
+
+p_group_posteriors_prolific <- ggplot(data = cost_travel_stan_fit_group_prolific,
+       aes(y = 0,
+           x = params_val,
+           fill = stat(quantile))) +
+  ggridges::geom_density_ridges_gradient(quantile_lines = TRUE, 
+                               quantile_fun = hdi, 
+                               vline_linetype = 2) +
+  geom_vline(data = cost_travel_stan_group_prolific,
+           aes(xintercept = mean),
+           color = "grey20") +
+  facet_wrap(~ param_name, 
+             scales = "free") + 
+  # labs(title = "Posterior samples of group-level parameters",
+  labs(title = "Prolific",
+       y = "Number of samples",
+       x = "Parameter value") +
+  theme(text = element_text(family = "Times New Roman",
+                            size = 14),
+        axis.text = element_blank(),
+        # title = element_blank(),
+        # axis.title = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.x = element_text(family = "Times New Roman",
+                            size = 12),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="black")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) + 
+  scale_fill_manual(values = c("transparent", 
+                               "grey50", 
+                               "transparent"), 
+                    guide = "none")
+
+ggdraw() +
+  draw_plot(p_group_posteriors_prolific, 
+            x = 0, 
+            y = 0, 
+            width = 1, 
+            height = 1) 
+
+```
+
+
+```{r figure_individual_differences_cost_histogram}
+setwd('~/Google Drive/Shared drives/foraging_project/STAN_model/foraging_prolific_cmdstan')
+
+cost_travel_subj_prolific <- read_csv("cost_travel_subj_prolific_11_01_21.csv") %>%
+# cost_travel_subj_prolific <- read_csv("effort_cost_prolific_allsubs_nocovar_09_09_22.csv") %>%
+  # mutate(param_name = ifelse(param_name == "cost_Mismatching", "cost_mismatching", param_name),
+  #        param_name = ifelse(param_name == "cost_Matching", "cost_matching", param_name),
+   mutate(param_name_str = case_when(param_name == "cost_large" ~ "Physical effort cost",
+                                    param_name == "cost_small" ~ "Physical low effort cost",
+                                    param_name == "cost_matching" ~ "Cognitive low effort cost",
+                                    param_name == "cost_mismatching" ~ "Cognitive effort cost",
+                                    param_name == "inv_temp" ~ "Inverse tempurature"))
+  
+cost_min_prolific <- min(filter(cost_travel_subj_prolific, 
+                       param_name == "cost_mismatching" | 
+                param_name == "cost_large")$lower)
+cost_max_prolific <- max(filter(cost_travel_subj_prolific, 
+                       param_name == "cost_mismatching" | 
+                       param_name == "cost_large")$upper)
+
+cost_min <- cost_min_prolific
+cost_max <- cost_max_prolific
+
+p_cost_travel_histogram_prolific <- ggplot(data = cost_travel_subj_prolific %>%
+         filter(param_name == "cost_mismatching" | 
+                param_name == "cost_large")) +
+  geom_histogram(aes(mean), 
+                 binwidth = 2) + 
+  facet_wrap(~ param_name_str, ncol=1) + 
+  labs(title = "Prolific",
+       x = " ") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  theme(text = element_text(size = 14,
+                            family = "Times New Roman"),
+        axis.text = element_text(size = 14),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(size = 14,
+                                  colour="black"),
+        axis.title.y = element_blank()) + 
+  scale_y_continuous(breaks=scales::breaks_pretty()) + 
+  scale_x_continuous(breaks=scales::breaks_pretty(),
+                     limits = c(cost_min,
+                                cost_max))
+
+ggdraw() +
+  draw_plot(p_cost_travel_histogram_prolific, 
+            x = 0, 
+            y = 0, 
+            width = 1, 
+            height = 1) 
+
+```
+
+
+```{r figure_individual_scatterplot}
+
+cost_travel_param_subj_prolific <- cost_travel_subj_prolific %>%
+         mutate(HDIInterval_width = upper - lower) %>%
+         ungroup() %>%
+         select(-param_name_str) %>%
+         pivot_wider(names_from = param_name,
+                     values_from = c(mean, lower, upper, HDIInterval_width))
+
+cost_max <- max(max(cost_travel_param_subj_prolific$upper_cost_large),
+                max(cost_travel_param_subj_prolific$upper_cost_mismatching))
+cost_min <- min(min(cost_travel_param_subj_prolific$lower_cost_large),
+                min(cost_travel_param_subj_prolific$lower_cost_mismatching))
+
+p_cost_travel_scatter_prolific <- ggplot(data = cost_travel_param_subj_prolific,
+       aes(x = mean_cost_mismatching,
+           y = mean_cost_large)) +
+  labs(title = "Prolific",
+       x = "Cognitive Effort Cost",
+       y = "Physical Effort Cost") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  geom_hline(aes(yintercept = 0), 
+           color = "black") + 
+  geom_errorbar(aes(xmin = lower_cost_mismatching,
+                    xmax = upper_cost_mismatching),
+                alpha = 0.1) +
+  geom_errorbar(aes(ymin = lower_cost_large,
+                    ymax = upper_cost_large),
+                alpha = 0.1) + 
+  geom_point(color = "black",
+             fill = "white",
+             alpha = 0.75,
+             pch=21) + 
+  theme(text = element_text(size = 14,
+                            family = "Times New Roman"),
+        axis.text = element_text(size = 14)) + 
+    coord_fixed(xlim = c(cost_min, cost_max),
+                ylim = c(cost_min, cost_max))
+
+ggdraw() +
+  draw_plot(p_cost_travel_scatter_prolific, 
+            x = 0, 
+            y = 0, 
+            width = 1, 
+            height = 1) 
+
+# Does the correlation get stronger if you remove people with smaller HDI intervals? 
+
+cor.test(cost_travel_param_subj_prolific$mean_cost_large,
+         cost_travel_param_subj_prolific$mean_cost_mismatching)
+
+outlier_HDIInterval_width_cost_mismatching <- (mean(cost_travel_param_subj_prolific$HDIInterval_width_cost_mismatching) +
+                                                 1*sd(cost_travel_param_subj_prolific$HDIInterval_width_cost_mismatching))
+outlier_HDIInterval_width_cost_large <- (mean(cost_travel_param_subj_prolific$HDIInterval_width_cost_large) +
+                                                 1*sd(cost_travel_param_subj_prolific$HDIInterval_width_cost_large))
+cost_travel_param_subj_prolific_HDIInterval_exclude <- cost_travel_param_subj_prolific %>%
+  filter(HDIInterval_width_cost_mismatching < outlier_HDIInterval_width_cost_mismatching,
+         HDIInterval_width_cost_large < outlier_HDIInterval_width_cost_large)
+cor.test(cost_travel_param_subj_prolific_HDIInterval_exclude$mean_cost_large,
+         cost_travel_param_subj_prolific_HDIInterval_exclude$mean_cost_mismatching)
+
+ggplot(data = cost_travel_param_subj_prolific) + 
+  geom_histogram(aes(x = HDIInterval_width_cost_large)) + 
+  geom_vline(aes(xintercept = outlier_HDIInterval_width_cost_large)) + 
+  labs(x = "HDI Interval Width",
+       y = "Number of participants",
+       title = "HDI Interval Width: Physical Effort Cost",
+       subtitle = "vertical line = 1*SD above mean HDI Interval Width")
+
+ggplot(data = cost_travel_param_subj_prolific) + 
+  geom_histogram(aes(x = HDIInterval_width_cost_mismatching)) + 
+  geom_vline(aes(xintercept = outlier_HDIInterval_width_cost_mismatching)) + 
+  labs(x = "HDI Interval Width",
+       y = "Number of participants",
+       title = "HDI Interval Width: Cognitive Effort Cost",
+       subtitle = "vertical line = 1*SD above mean HDI Interval Width")
+
+
+```
+
+# FORAGING COST TRAVEL TASK BEHAVIOR RELATIONSHIPS 
+
+```{r figure_cog_performance_effort_cost}
+
+# TODO seems like I have N-Back data for CCNP001104 but not choiceData.. it seems..
+cog_performance_corrs_prolific <- MSIT_performance %>%
+      select(-MSIT_trial_type_str) %>%
+      pivot_wider(names_from = MSIT_trial_type,
+                  values_from = c(accuracy,
+                                  reaction_time)) %>%
+    mutate(diff_msit_reaction_time = reaction_time_mismatching -
+             reaction_time_matching,
+           diff_msit_accuracy = accuracy_mismatching - 
+             accuracy_matching)
+
+cog_Training_performance_corrs_prolific <- MSIT_Training_performance %>%
+      select(-MSIT_trial_type_str) %>%
+      pivot_wider(names_from = MSIT_trial_type,
+                  values_from = c(accuracy,
+                                  reaction_time)) %>%
+    mutate(diff_msit_reaction_time_training = reaction_time_mismatching -
+             reaction_time_matching,
+           diff_msit_accuracy_training = accuracy_mismatching - 
+             accuracy_matching) %>%
+  rename(accuracy_matching_training = accuracy_matching,
+         accuracy_mismatching_training = accuracy_mismatching,
+         reaction_time_matching_training = reaction_time_matching,
+         reaction_time_mismatching_training = reaction_time_mismatching,
+         subject_id = prolific_ID)
+
+cog_cost_travel_performance_corr_prolific <- cost_travel_param_subj_prolific %>%
+  rename(subject_id = subjectID) %>%
+  full_join(., 
+            cog_performance_corrs_prolific,
+            by = "subject_id") %>%
+  full_join(cog_Training_performance_corrs_prolific,
+            by = "subject_id")
+
+# Prolific - accuracy 
+# MSIT vs. cognitive cost 
+p_cog_cost_travel_performance_prolific <- ggplot(data = cog_cost_travel_performance_corr_prolific,
+       aes(x = mean_cost_mismatching,
+           y = accuracy_mismatching)) +
+  labs(title = "Prolific",
+       y = "MSIT Interference \n Trial Accuracy",
+       x = " ") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  geom_point(color = "black",
+             fill = "white",
+             alpha = 0.75,
+             pch=21) + 
+  theme(text = element_text(size = 12,
+                            family = "Times New Roman"),
+        axis.text = element_text(size = 12)) + # ,
+        # axis.title.x = element_blank()) + 
+  geom_smooth(method = "lm",
+              color = "grey30") 
+
+p_cog_cost_travel_performance_diff_prolific <- ggplot(data = cog_cost_travel_performance_corr_prolific,
+       aes(x = mean_cost_mismatching,
+           y = diff_msit_accuracy)) +
+  labs(title = " ", # "Prolific",
+       y = "Change MSIT accuracy \n (Interference - congruent)",
+       x = "Cognitive Effort Cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  geom_point(color = "black",
+             fill = "white",
+             alpha = 0.75,
+             pch=21) + 
+  theme(text = element_text(size = 12,
+                            family = "Times New Roman"),
+        # title = element_blank(),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 12)) + 
+  geom_smooth(method = "lm",
+              color = "grey30")
+
+p_cog_cost_travel_performance_rt_diff_prolific <- ggplot(data = cog_cost_travel_performance_corr_prolific,
+       aes(x = mean_cost_mismatching,
+           y = diff_msit_reaction_time)) +
+  labs(title = " ", #"Prolific",
+       y = "Reaction Time \n Interference Effect", x = " ") + 
+       # x = "Cognitive Effort Cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  geom_point(color = "black",
+             fill = "white",
+             alpha = 0.75,
+             pch=21) + 
+  theme(text = element_text(size = 12,
+                            family = "Times New Roman"),
+        # title = element_blank(),
+        axis.title = element_text(size = 12),
+        axis.text = element_text(size = 12)) + 
+  geom_smooth(method = "lm",
+              color = "grey30")
+
+# accuracy - combine plots 
+ggdraw() +
+  draw_plot(p_cog_cost_travel_performance_prolific,
+            x = 0,
+            y = 0,
+            width = .333,
+            height = .5) +
+  draw_plot(p_cog_cost_travel_performance_diff_prolific,
+            x = 0.333,
+            y = 0,
+            width = .333,
+            height = .5) +
+  draw_plot(p_cog_cost_travel_performance_rt_diff_prolific,
+            x = 0.666,
+            y = 0,
+            width = .333,
+            height = .5)
+
+# Stats for Prolific
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$accuracy_mismatching)
+
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$diff_msit_accuracy)
+
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$diff_msit_reaction_time)
+
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$accuracy_mismatching_training)
+
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$diff_msit_accuracy_training)
+
+cor.test(cog_cost_travel_performance_corr_prolific$mean_cost_mismatching,
+         cog_cost_travel_performance_corr_prolific$diff_msit_reaction_time_training)
+
+
+t.test(cog_cost_travel_performance_corr_prolific$accuracy_matching,
+       cog_cost_travel_performance_corr_prolific$accuracy_mismatching,
+       paired = TRUE)
+
+t.test(cog_cost_travel_performance_corr_prolific$reaction_time_matching,
+       cog_cost_travel_performance_corr_prolific$reaction_time_mismatching,
+       paired = TRUE)
+
+
+
+# Amitai suggestsresidualizing out performance and testing is intercept is still reliably greater than zero 
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + reaction_time_matching + 
+                                        accuracy_matching + reaction_time_mismatching + accuracy_mismatching',
+                                        data = cog_cost_travel_performance_corr_prolific)
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + reaction_time_matching',
+                                        data = cog_cost_travel_performance_corr_prolific)
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + diff_msit_reaction_time + diff_msit_accuracy',
+                                        data = cog_cost_travel_performance_corr_prolific)
+
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + diff_msit_reaction_time_training + diff_msit_accuracy_training',
+                                        data = cog_cost_travel_performance_corr_prolific)
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1',
+                                        data = cog_cost_travel_performance_corr_prolific)
+summary(effort_cost_residuals_performance)
+
+## THIS ONE
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + diff_msit_reaction_time_log + 
+                                        diff_msit_accuracy_log',
+                                        data = cog_cost_travel_performance_corr_prolific %>%
+                                          mutate(reaction_time_matching_log = log(reaction_time_matching),
+                                                 reaction_time_mismatching_log = log(reaction_time_mismatching),
+                                                 diff_msit_reaction_time_log = reaction_time_mismatching_log- reaction_time_matching_log,
+                                                 accuracy_matching_log = log(accuracy_matching),
+                                                 accuracy_mismatching_log = log(accuracy_mismatching),
+                                                 diff_msit_accuracy_log = accuracy_mismatching_log-
+                                                   accuracy_matching_log))
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + 
+                                        diff_msit_accuracy_log',
+                                        data = cog_cost_travel_performance_corr_prolific %>%
+                                          mutate(reaction_time_matching_log = log(reaction_time_matching),
+                                                 reaction_time_mismatching_log = log(reaction_time_mismatching),
+                                                 diff_msit_reaction_time_log = reaction_time_mismatching_log- reaction_time_matching_log,
+                                                 accuracy_matching_log = log(accuracy_matching),
+                                                 accuracy_mismatching_log = log(accuracy_mismatching),
+                                                 diff_msit_accuracy_log = accuracy_mismatching_log-
+                                                   accuracy_matching_log))
+summary(effort_cost_residuals_performance)
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + 
+                                        diff_msit_reaction_time_log',
+                                        data = cog_cost_travel_performance_corr_prolific %>%
+                                          mutate(reaction_time_matching_log = log(reaction_time_matching),
+                                                 reaction_time_mismatching_log = log(reaction_time_mismatching),
+                                                 diff_msit_reaction_time_log = reaction_time_mismatching_log- reaction_time_matching_log,
+                                                 accuracy_matching_log = log(accuracy_matching),
+                                                 accuracy_mismatching_log = log(accuracy_mismatching),
+                                                 diff_msit_accuracy_log = accuracy_mismatching_log-
+                                                   accuracy_matching_log))
+summary(effort_cost_residuals_performance)
+##
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1',
+                                        data = cog_cost_travel_performance_corr_prolific)
+summary(effort_cost_residuals_performance)
+
+
+effort_cost_residuals_performance <- lm('mean_cost_mismatching ~ 1 + accuracy_matching_log + accuracy_mismatching_log + diff_msit_reaction_time_log',
+                                        data = cog_cost_travel_performance_corr_prolific %>%
+                                          mutate(reaction_time_matching_log = log(reaction_time_matching),
+                                                 reaction_time_mismatching_log = log(reaction_time_mismatching),
+                                                 diff_msit_reaction_time_log = log(diff_msit_reaction_time),
+                                                 accuracy_matching_log = log(accuracy_matching),
+                                                 accuracy_mismatching_log = log(accuracy_mismatching)))
+summary(effort_cost_residuals_performance)
+
+```
+
+
+
+
+
+
+

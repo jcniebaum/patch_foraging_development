@@ -1,0 +1,889 @@
+---
+title: "effort_cost_data_prepare_stan"
+output: html_document
+date: 11/11/2022 
+---
+
+Script to make a csv file with headers corresponding to STAN model:
+data {
+	int NS;
+	int MT;
+	int NT[NS];
+	int choose_stay[NS,MT];
+	matrix[NS,MT] total_reward;  
+	matrix[NS,MT] total_harvest_periods;  
+	matrix[NS,MT] number_trees; 
+	matrix[NS,MT] expected_reward;
+	matrix[NS,MT] is_1back; 
+	matrix[NS,MT] is_3back;  
+	matrix[NS,MT] is_small;  
+	matrix[NS,MT] is_large;  
+}
+Then can use this to test out the python code for converting to STAN style python data structures.
+
+This file prepares the data for Stan and also runs it using cmdstanr 
+
+trying it without log apples because I wonder if that's making the results weird, and harder to interpret
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyr)
+library(tidyverse)
+library(magrittr)
+library(data.table)
+library(dplyr) 
+library(Hmisc) 
+library(corrgram)
+library(rstan)
+library(bayesplot)
+library(ggforce)
+library(ggpubr)
+library(cmdstanr)
+
+```
+
+
+
+```{r load_data, include=FALSE, echo=FALSE}
+
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+
+choiceData_full <-read_csv("tdcs_choiceData_pre_exclude_11_11_22.csv")
+
+choiceData_filter <- choiceData_full %>%
+  arrange(subject_id) %>%
+  filter(decision != "null", 
+         !is.na(expectedReward),
+         is_missed == FALSE) 
+
+which_S <- data.frame(subject_id = unique(choiceData_filter$subject_id)) %>%
+  mutate(which_S = row_number())
+  
+#choiceData_orig doesnt look right, subject IDs all mixed up
+choiceData <- choiceData_filter %>%
+  mutate(choose_stay = ifelse(decision == 'stay', 1, 0),
+         is_1back = ifelse(effort_level == "low" &
+                             travel_task == "nback",
+                         1, 0),
+         is_3back = ifelse(effort_level == "high" &
+                             travel_task == "nback", 
+                         1, 0),
+         is_small = ifelse(effort_level == "low" &
+                             travel_task == "bp", 
+                         1, 0),
+         is_large = ifelse(effort_level == "high" &
+                             travel_task == "bp", 
+                         1, 0)) %>%
+  full_join(., which_S, by = c("subject_id"))
+
+length(unique(choiceData$subject_id))
+
+```
+
+
+```{r}
+# get n harvest periods
+harvest_time <- 2
+minutes_per_condition <- 14
+n_harvest_periods <- minutes_per_condition*60/harvest_time
+
+# get n trees
+number_trees <- choiceData %>%
+    group_by(subject_id,
+             travel_task,
+             effort_level) %>%
+    filter(decision == "exit") %>%
+    count() %>%
+  rename(number_trees = n)
+
+# get total_rewards
+total_rewards <- choiceData %>% 
+    group_by(subject_id,
+             travel_task,
+             effort_level) %>%
+  summarise(total_reward = sum(reward, na.rm = TRUE)) 
+
+# put together into data 
+data <- choiceData %>%
+  full_join(., total_rewards, by = c("subject_id", "travel_task", "effort_level")) %>%
+  full_join(., number_trees, by = c("subject_id", "travel_task", "effort_level")) %>%
+  # filter(!is.na(expectedReward),
+  #        # !is.na(isStay),
+  #        # which_S < 11,
+  #        is_missed == FALSE) %>%
+  mutate(total_harvest_periods = n_harvest_periods,
+         expected_reward = expectedReward)
+
+subs <- unique(data$subject_id)
+
+```
+
+
+```{r}
+NT <- data %>%
+  group_by(subject_id) %>%
+  tally() %>%
+  rename(NT = n)
+
+NS <- length(unique(data$subject_id))
+
+MT <- max(NT$NT)
+
+foraging_stan_df <- data %>%
+  mutate(NS = NS,
+         MT = MT) %>%  
+  full_join(.,
+            NT, 
+            by = c("subject_id")) %>%
+  select(NS,
+         NT,
+         MT,
+         which_S,
+         choose_stay,
+         total_reward,
+         total_harvest_periods,
+         number_trees,
+         expected_reward,
+         is_1back,
+         is_3back,
+         is_small,
+         is_large,
+         subject_id)
+
+```
+
+```{r stan_data}
+K <- dim(data)[1]
+
+# int NS;
+# int K;
+# int choose_stay[K];
+# int<lower=1,upper=NS> which_S[K];
+# vector[K] total_reward;
+# vector[K] total_harvest_periods;
+# vector[K] number_trees;
+# vector[K] expected_reward;
+# vector[K] is_1back;
+# vector[K] is_3back;
+# vector[K] is_small;
+# vector[K] is_large;
+	
+foraging_ccnp_standata <- list(NS = NS,
+                               K = K,
+                               choose_stay = foraging_stan_df$choose_stay, 
+                               which_S = foraging_stan_df$which_S,
+                               total_reward = foraging_stan_df$total_reward, 
+                               total_harvest_periods = foraging_stan_df$total_harvest_periods, 
+                               number_trees = foraging_stan_df$number_trees,
+                               expected_reward = foraging_stan_df$expected_reward,
+                               is_1back = foraging_stan_df$is_1back,
+                               is_3back = foraging_stan_df$is_3back,
+                               is_small = foraging_stan_df$is_small,
+                               is_large = foraging_stan_df$is_large)
+```
+
+
+
+```{r}
+setwd("~/git_projects/foraging_tdcs/tdcs_foraging_data/")
+write_csv(foraging_stan_df,
+          "tdcs_stan_data_11_11_22.csv")
+
+```
+
+
+```{r run_cmdstanr}
+file <- file.path("~/git_projects/foraging_tdcs/analysis_files/", "fit_stan_ccnp_model_efficent.stan")
+mod <- cmdstan_model(file)
+mod$print()
+
+fit <- mod$sample(
+  data = foraging_ccnp_standata, 
+  seed = 123, 
+  chains = 4, 
+  parallel_chains = 4,
+  refresh = 500 # print update every 500 iters
+)
+```
+
+
+
+
+```{r cost3Back_stan_fit}
+
+# cost_travel_fit_full <- as.data.frame(cost_travel_stan_fit_full)
+# setwd("/Volumes/GoogleDrive/Shared drives/foraging_project/foraging_remote_studies/foraging_sona/")
+# write_csv(cost_travel_fit_full, "cost_travel_fit_sona_stan_05_08_21.csv")
+# saveRDS(cost_travel_stan_fit_full, "stan_fit_cost_travel_sona_05_08_21.rds")
+
+# cost_travel_fit_full <- read_csv("cost_travel_fit_sona_stan_05_08_21.csv")
+# stan_fit_cost_travel <- readRDS("stan_fit_cost_travel_sona_05_08_21.csv")
+# 
+
+get_subID <- function(var_name){
+  ind1 = which(strsplit(var_name, "")[[1]]=="[")
+  ind2 = which(strsplit(var_name, "")[[1]]==",")
+  i = as.numeric(substring(var_name,ind1+1, ind2-1))
+  subID = as.numeric(subs[i])
+  return(subID)
+}
+
+get_param <- function(var_name, fit_vars){
+  ind1 = which(strsplit(var_name, "")[[1]]==",")
+  ind2 = which(strsplit(var_name, "")[[1]]=="]")
+  i = as.numeric(substring(var_name,ind1+1, ind2-1))
+  var_name_new = fit_vars[i]
+  return(var_name_new)
+}
+
+get_param_group <- function(var_name, fit_vars){
+  ind1 = which(strsplit(var_name, "")[[1]]=="[")
+  ind2 = which(strsplit(var_name, "")[[1]]=="]")
+  i = as.numeric(substring(var_name,ind1+1, ind2-1))
+  var_name_new = fit_vars[i]
+  return(var_name_new)
+}
+
+cost_travel_fit_vars <- c("inv_temp",
+                        "cost_1back",
+                        "cost_3back",
+                        "cost_small",
+                        "cost_large")
+```
+
+
+
+```{r group_params}
+
+cost_travel_stan_fit_full <- fit$draws(format = "df")
+
+cost_travel_fit_group <- cost_travel_stan_fit_full %>%
+  select(contains("_ms")) %>%
+  pivot_longer(everything(),
+               names_to = "param", 
+               values_to = "params_val")
+
+cost_travel_fit_group <- within(cost_travel_fit_group, 
+       param_name <- get_param_group(param, 
+                       cost_travel_fit_vars))
+
+cost_travel_fit_group$param_name <- factor(cost_travel_fit_group$param_name, 
+                                              levels = c("cost_1back", 
+                                                         "cost_3back",
+                                                         "cost_small",
+                                                         "cost_large", 
+                                                         "inv_temp"))
+
+ggplot(data = cost_travel_fit_group) +
+  geom_density(aes(params_val),
+               fill = "blue") + 
+  facet_wrap(~ param_name, scales = "free", ncol=2) + 
+  labs(title = "group betas samples") + 
+  theme(text = element_text(size = 14),
+      axis.text = element_text(size = 14)) + 
+  labs(title = "Posterior samples of group-level parameters",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+  
+ggplot(data = cost_travel_fit_group) +
+  geom_histogram(aes(params_val),
+                 bins = 50) + 
+  facet_wrap(~ param_name, scales = "free", ncol=2) + 
+  labs(title = "group betas samples") + 
+  theme(text = element_text(size = 14),
+      axis.text = element_text(size = 14)) + 
+  labs(title = "Posterior samples of group-level parameters",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+
+
+cost_travel_fit_subj1 <- cost_travel_stan_fit_full %>%
+  select(contains("_s[")) %>%
+  pivot_longer(everything(),
+               names_to = "param", 
+               values_to = "params_val")
+cost_travel_fit_subj2 <- within(cost_travel_fit_subj1, 
+                                subjectID <- get_subID(param))
+cost_travel_fit_subj <- within(cost_travel_fit_subj2, 
+                                param_name <- get_param(param,
+                                                        cost_travel_fit_vars))
+
+# for (p in 1:5){
+#   tmp_plot <- ggplot(data = cost_travel_fit_subj) +
+#       geom_histogram(aes(params_val)) +
+#       ggforce::facet_wrap_paginate(param_name ~ subjectID,
+#                  nrow = 1,
+#                  ncol = 5,
+#                  page = p,
+#                  scales = "free") +
+#       labs(title = "subject betas samples")
+#   plot(tmp_plot)
+# }
+
+```
+
+```{r}
+omega_tau_r_fit_group <- cost_travel_stan_fit_full %>%
+  select(contains("r["),
+         contains("omega["),
+         contains("tau["),
+         contains("tau_raw["),
+         contains("sigma")) %>%
+  pivot_longer(everything(),
+               names_to = "param", 
+               values_to = "params_val")
+
+ggplot(data = omega_tau_r_fit_group %>%
+         filter(stringr::str_detect(param, "omega"))) +
+  geom_histogram(aes(params_val), #bins = 50
+                 binwidth = 0.01) + 
+  ggforce::facet_wrap_paginate(~ param, 
+                      nrow = 3,
+                       ncol = 5,
+                       page = 2,
+                       scales = "free") +
+  theme(text = element_text(size = 8),
+      axis.text = element_text(size = 8)) + 
+  labs(title = "Posterior samples of group-level parameters",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 8),
+        axis.text = element_text(size = 8),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+
+
+ggplot(data = omega_tau_r_fit_group %>%
+         filter(stringr::str_detect(param, "r"))) +
+  geom_histogram(aes(params_val), #bins = 50
+                 binwidth = 0.01) + 
+  ggforce::facet_wrap_paginate(~ param, 
+                      nrow = 3,
+                       ncol = 5,
+                       page = 1,
+                       scales = "free") +
+  theme(text = element_text(size = 8),
+      axis.text = element_text(size = 8)) + 
+  labs(title = "Posterior samples of group-level parameters",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 8),
+        axis.text = element_text(size = 8),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+
+ggplot(data = omega_tau_r_fit_group %>%
+         filter(stringr::str_detect(param, "tau"))) +
+  geom_histogram(aes(params_val), 
+                 bins = 100) + 
+  ggforce::facet_wrap_paginate(~ param, 
+                      nrow = 3,
+                       ncol = 5,
+                       page = 1,
+                       scales = "free") +
+  theme(text = element_text(size = 8),
+      axis.text = element_text(size = 8)) + 
+  labs(title = "Posterior samples of group-level parameters",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 8),
+        axis.text = element_text(size = 8),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+
+ggplot(data = cost_travel_stan_fit_full) +
+  geom_histogram(aes(x = `r[3,5]`), 
+                 bins = 50) +  
+  theme(text = element_text(size = 8),
+      axis.text = element_text(size = 8)) + 
+  labs(title = "Posterior samples of \n cognitive vs physical effort cost correlation",
+       y = "Number of samples",
+       x = "Parameter value") + 
+  theme(text = element_text(size = 8),
+        axis.text = element_text(size = 8),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="grey20")) + 
+  scale_x_continuous(breaks=scales::pretty_breaks()) 
+
+```
+
+```{r figure_correlation_matrix}
+# can also try to visualize the correlation matrix with bayesplot 
+mcmc_intervals(cost_travel_stan_fit_full %>% select(contains("r[")))
+
+
+```
+
+
+```{r convergence}
+bayesplot::mcmc_trace(cost_travel_stan_fit_full,
+           pars = vars(contains("_ms")))
+bayesplot::mcmc_trace(cost_travel_stan_fit_full,
+           pars = vars(contains("omega[3,5]")))
+bayesplot::mcmc_trace(cost_travel_stan_fit_full,
+           pars = vars(contains("r[3,5]")))
+bayesplot::mcmc_trace(cost_travel_stan_fit_full,
+           pars = vars(contains("r[5,3]")))
+```
+
+```{r}
+group_param_corr_fit <- list()
+for (v in 1:length(cost_travel_fit_vars)){
+  for (vv in 1:length(cost_travel_fit_vars)){
+    if (v != vv){
+         tmp_corr <- cost_travel_stan_fit_full %>%
+                    select(corr = paste0("r[",v,",",vv,"]")) %>% 
+                    mutate(param1 = cost_travel_fit_vars[v],
+                           param2 = cost_travel_fit_vars[vv])
+         group_param_corr_fit <- bind_rows(group_param_corr_fit, tmp_corr)
+    }
+  }
+}
+# add HDI & plot 
+group_param_corr_fit_hdi <- group_param_corr_fit %>%
+  group_by(param1, param2) %>%
+  summarise(mean = mean(corr), 
+            lower = HDInterval::hdi(corr, credMass = 0.95)[1],
+            upper = HDInterval::hdi(corr, credMass = 0.95)[2])
+
+
+ggplot(data = group_param_corr_fit %>%
+         filter(param1 == "cost_3back", 
+                param2 == "cost_large")) +
+  geom_histogram(aes(corr), 
+                 bins = 50) + 
+  geom_vline(data = group_param_corr_fit_hdi %>%
+               filter(param1 == "cost_3back", 
+                      param2 == "cost_large"),
+             aes(xintercept = lower)) + 
+  geom_vline(data = group_param_corr_fit_hdi %>%
+             filter(param1 == "cost_3back", 
+                    param2 == "cost_large"),
+           aes(xintercept = upper)) + 
+  facet_grid(param1 ~ param2) + 
+  labs(title = "Posterior samples of correlation",
+       subtitle = "Black lines = 95% Highest Density Interval",
+       y = "Number of samples",
+       x = "Parameters correlation value") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "grey80") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="black")) #+ 
+  # scale_x_continuous(breaks=c(-0.8, -0.4, 0, 0.4, 0.8)) 
+
+ggplot(data = group_param_corr_fit %>%
+         filter(param1 == "cost_3back", 
+                param2 == "inv_temp")) +
+  geom_histogram(aes(corr), 
+                 bins = 50) + 
+  geom_vline(data = group_param_corr_fit_hdi %>%
+               filter(param1 == "cost_3back", 
+                      param2 == "inv_temp"),
+             aes(xintercept = lower)) + 
+  geom_vline(data = group_param_corr_fit_hdi %>%
+             filter(param1 == "cost_3back", 
+                    param2 == "inv_temp"),
+           aes(xintercept = upper)) + 
+  facet_grid(param1 ~ param2) + 
+  labs(title = "Posterior samples of correlation",
+       subtitle = "Black lines = 95% Highest Density Interval",
+       y = "Number of samples",
+       x = "Parameters correlation value") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "grey80") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(colour="black")) #+ 
+  # scale_x_continuous(breaks=c(-0.8, -0.4, 0, 0.4, 0.8)) 
+
+```
+
+
+```{r mean_per_subject}
+# convert STAN output to R data.frame
+get_subID <- function(var_name){
+  ind1 = which(strsplit(var_name, "")[[1]]=="[")
+  ind2 = which(strsplit(var_name, "")[[1]]==",")
+  i = as.numeric(substring(var_name,ind1+1, ind2-1))
+  subID = subs[i]
+  return(subID)
+}
+
+get_param_subj <- function(var_name, fit_vars){
+  ind1 = which(strsplit(var_name, "")[[1]]==",")
+  ind2 = which(strsplit(var_name, "")[[1]]=="]")
+  i = as.numeric(substring(var_name, ind1+1, ind2-1))
+  var_name_new = fit_vars[i]
+  return(var_name_new)
+}
+
+cost_travel_fit_subj <- cost_travel_stan_fit_full %>%
+  select(contains("_s[")) %>%
+  pivot_longer(everything(),
+               names_to = "params", 
+               values_to = "params_val") %>%
+  rowwise() %>%
+  mutate(subjectID = get_subID(params),
+  param_name = get_param_subj(params,
+                              cost_travel_fit_vars))
+
+cost_travel_stan_subj <- cost_travel_fit_subj %>%
+  group_by(param_name, subjectID) %>%
+  summarise(mean = mean(params_val), 
+            lower = HDInterval::hdi(params_val, credMass = 0.95)[1],
+            upper = HDInterval::hdi(params_val, credMass = 0.95)[2]) %>%
+            # lower = HDInterval::hdi(params_val, credMass = 0.8)[1],
+            # upper = HDInterval::hdi(params_val, credMass = 0.8)[2]) %>%
+  pivot_wider(names_from = "param_name",
+              values_from = c("mean",
+                              "lower",
+                              "upper")) %>%
+  mutate(subjectID = as.factor(subjectID))
+
+cost_travel_subj <- cost_travel_fit_subj %>%
+  group_by(param_name, subjectID) %>%
+  summarise(mean = mean(params_val), 
+            # lower = HDInterval::hdi(params_val, credMass = 0.8)[1],
+            # upper = HDInterval::hdi(params_val, credMass = 0.8)[2]) %>%
+            lower = HDInterval::hdi(params_val, credMass = 0.95)[1],
+            upper = HDInterval::hdi(params_val, credMass = 0.95)[2]) %>%
+  mutate(HDIInterval_width = upper - lower) #%>% 
+  # left_join(., subs_diagnostic_group, by = c("subjectID"))
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back" | 
+                param_name == "cost_large") %>%
+         mutate(param_name_plot = case_when(param_name == "cost_3back" ~ "Cognitive Effort Cost",
+                                            param_name == "cost_large" ~ "Physical Effort Cost"),
+                # diagnostic_group_plot = case_when(diagnostic_group == "mdd" ~ "Depression",
+                                          # diagnostic_group == "control" ~ "Comparison"))) +
+  geom_histogram(aes(mean, fill = diagnostic_group_plot), 
+                 bins = 40)  + 
+  scale_fill_manual(values = c("grey30", 
+                               "grey70")) + 
+  facet_wrap(~ param_name_plot, ncol=1) + 
+  labs(title = "Average effort cost per individual",
+       y = "Number of participants",
+       x = "Effort cost (apples)",
+       fill = "Diagnostic group") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  theme(text = element_text(size = 20, family = "Times New Roman"),
+        axis.text = element_text(size = 16),
+        strip.background = element_rect(fill="white"),
+        strip.text = element_text(size = 16, 
+                                  colour="black")) #+
+    # coord_cartesian(xlim = c(-50, 200))
+  # scale_x_continuous(breaks=c(-0.8, -0.4, 0, 0.4, 0.8)) +
+  # theme_black 
+cost_travel_diagnostic_group <- cost_travel_subj %>%
+  filter(param_name == "cost_3back" | param_name == "cost_large") %>%
+  group_by(diagnostic_group,
+           param_name) %>%
+  summarise(cost_effort = mean(mean),
+            cost_effort_sd = sd(mean)) %>%
+  mutate(cost_effort_sem = ifelse(diagnostic_group == "mdd", 
+                                  cost_effort_sd/sqrt(nsubj_mdd), 
+                                  cost_effort_sd/sqrt(nsubj_control)),
+         diagnostic_group_plot = case_when(diagnostic_group == "mdd" ~ "Depression",
+                                           diagnostic_group == "control" ~ "Comparison"),
+         effort_type = case_when(param_name == "cost_3back" ~ "Cognitive effort",
+                                 param_name == "cost_large" ~ "Physical effort"))
+
+ggplot(data = cost_travel_diagnostic_group) + 
+  geom_bar(aes(x = effort_type, 
+               y = cost_effort,
+               fill = diagnostic_group_plot),
+           stat = "identity", 
+           position = position_dodge(), 
+           width = 0.6) + 
+      geom_errorbar(aes(x = effort_type, 
+                        fill = diagnostic_group_plot,
+                      ymax = cost_effort + cost_effort_sem, 
+                      ymin = cost_effort - cost_effort_sem), 
+                      width = 0, 
+                      size = 1, 
+                      position = position_dodge(width=0.6), 
+                      color = "grey10") + 
+  scale_fill_manual(values = c("grey30", "grey70")) + 
+  labs(title = "Average effort cost by diagnostic group",
+       fill = "Diagnostic group",
+       x = "Effort type",
+       y = "Effort cost (apples)") + 
+  theme(text = element_text(size = 14,
+                            family = "Times New Roman"),
+        axis.line.x = element_blank(),
+        plot.title = element_text(size = 14),
+        axis.text = element_text(size = 14), 
+        axis.title.y = element_text(size = 14, 
+                                    vjust = 2.5)) 
+
+
+  
+```
+
+```{r write_csv_effort_cost_participant}
+# write_csv(cost_travel_subj, "cost_travel_subj_ccnp_10_02_22.csv")
+```
+
+
+```{r uncertainty}
+# 9/28/2021
+# so it seems like taking out the most uncertain subjects doesnt change the results
+
+cost_travel_subj_uncertain_outliers <- cost_travel_subj %>%
+         filter(param_name == "cost_3back" | 
+                param_name == "cost_large") %>%
+  filter(HDIInterval_width > 125)
+uncertain_outlier_subs <- unique(cost_travel_subj_uncertain_outliers$subjectID)
+# going to exclude these participants and try the model again 
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "inv_temp")) + 
+  geom_histogram(aes(mean)) + 
+  geom_histogram(data = cost_travel_subj %>%
+         filter(param_name == "inv_temp",
+                subjectID %in% uncertain_outlier_subs),
+         aes(mean),
+         fill = "red") + 
+  labs(title = "Inverse tempurature",
+       subtitle = "red = highly uncertain participants")
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back")) + 
+  geom_histogram(aes(mean)) + 
+  geom_histogram(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back",
+                subjectID %in% uncertain_outlier_subs),
+         aes(mean),
+         fill = "red") + 
+  labs(title = "3-Back cost",
+       subtitle = "red = highly uncertain participants")
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_large")) + 
+  geom_histogram(aes(mean)) + 
+  geom_histogram(data = cost_travel_subj %>%
+         filter(param_name == "cost_large",
+                subjectID %in% uncertain_outlier_subs),
+         aes(mean),
+         fill = "red") + 
+  labs(title = "Large presses cost",
+       subtitle = "red = highly uncertain participants")
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back" | 
+                param_name == "cost_large")) + 
+  geom_histogram(aes(HDIInterval_width,
+                     fill = param_name)) + 
+  # geom_vline(aes(xintercept = 125)) + 
+  labs(title = "Highest density interval width")
+
+outliers_foraging_behavior <- data %>%
+  filter(choose_stay == 0) %>%
+  mutate(uncertain_outlier = ifelse(subject_id %in% uncertain_outlier_subs, TRUE, FALSE)) %>%
+  group_by(subject_id, 
+           uncertain_outlier,
+           is_1back, 
+           is_3back, 
+           is_small, 
+           is_large) %>%
+  summarise(exit_threshold = mean(expected_reward),
+            number_trees = mean(number_trees)) %>%
+  mutate(cond = case_when(is_1back == 1 ~ "is_1back",
+                          is_3back == 1 ~ "is_3back",
+                          is_small == 1 ~ "is_small",
+                          is_large == 1 ~ "is_large"))
+min(outliers_foraging_behavior$number_trees)
+max(outliers_foraging_behavior$number_trees)
+
+ggplot(data = outliers_foraging_behavior,
+       aes(x = exit_threshold,
+           group = uncertain_outlier,
+           fill = uncertain_outlier)) + 
+  geom_histogram() + 
+  facet_wrap(~ cond) + 
+  labs(title = "mean exit threshold per participant",
+       subtitle = "blue = uncertain outlier")
+
+ggplot(data = outliers_foraging_behavior,
+       aes(x = number_trees,
+           group = uncertain_outlier,
+           fill = uncertain_outlier)) + 
+  geom_histogram() + 
+  facet_wrap(~ cond) + 
+  labs(title = "numbers of trees per participant",
+       subtitle = "blue = uncertain outlier")
+
+cost_min <- min(filter(cost_travel_subj, 
+                       param_name == "cost_3back" | 
+                param_name == "cost_large")$lower)
+
+cost_max <- max(filter(cost_travel_subj, 
+                       param_name == "cost_3back" | 
+                param_name == "cost_large")$upper)
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back" | 
+                param_name == "cost_large") %>%
+         pivot_wider(names_from = param_name,
+                     values_from = c(mean, lower, upper, HDIInterval_width)),
+       aes(x = mean_cost_3back,
+           y = mean_cost_large)) +
+  labs(title = "Average effort cost per individual",
+       y = "Physical Effort Cost (apples)",
+       x = "Cognitive Effort Cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  geom_hline(aes(yintercept = 0), 
+           color = "black") + 
+  geom_errorbar(aes(xmin = lower_cost_3back,
+                    xmax = upper_cost_3back),
+                alpha = 0.3) +
+  geom_errorbar(aes(ymin = lower_cost_large,
+                    ymax = upper_cost_large),
+                alpha = 0.3) + 
+  geom_point(color = "blue") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14)) + 
+    coord_fixed(xlim = c(cost_min, cost_max),
+                  ylim = c(cost_min, cost_max))
+
+
+```
+
+```{r}
+# 9/28/21
+# now trying exclusion based on large cost values 
+
+cost_3back_subj_mean_sd <- cost_travel_subj %>%
+  filter(param_name == "cost_3back") %>%
+  summarise(cost_3back_mean = mean(mean,
+                                   na.rm = TRUE),
+            cost_3back_sd = sd(mean, 
+                               na.rm = TRUE),
+            cost_3back_exclude_upper = cost_3back_mean + 2*cost_3back_sd,
+            cost_3back_exclude_lower = cost_3back_mean - 2*cost_3back_sd)
+
+cost_3back_exclude_subj <- cost_travel_subj %>%
+  filter(param_name == "cost_3back") %>%
+  mutate(cost_3back_exclude = ifelse(mean < cost_3back_subj_mean_sd$cost_3back_exclude_lower | 
+                                       mean > cost_3back_subj_mean_sd$cost_3back_exclude_upper, 
+                                     TRUE, FALSE)) %>%
+  filter(cost_3back_exclude == TRUE) %>%
+  droplevels()
+
+cost_large_subj_mean_sd <- cost_travel_subj %>%
+  filter(param_name == "cost_large") %>%
+  summarise(cost_large_mean = mean(mean,
+                                   na.rm = TRUE),
+            cost_large_sd = sd(mean, 
+                               na.rm = TRUE),
+            cost_large_exclude_upper = cost_large_mean + 2*cost_large_sd,
+            cost_large_exclude_lower = cost_large_mean - 2*cost_large_sd)
+
+cost_large_exclude_subj <- cost_travel_subj %>%
+  filter(param_name == "cost_large") %>%
+  mutate(cost_large_exclude = ifelse(mean < cost_large_subj_mean_sd$cost_large_exclude_lower | 
+                                       mean > cost_large_subj_mean_sd$cost_large_exclude_upper, 
+                                     TRUE, FALSE)) %>%
+  filter(cost_large_exclude == TRUE) %>%
+  droplevels()
+
+cost_travel_outliers_exclude_subj <- unique(bind_rows(cost_3back_exclude_subj,
+                                      cost_large_exclude_subj)$subjectID)
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_3back")) +
+  geom_histogram(aes(mean), 
+                 bins = 100) + 
+  geom_vline(aes(xintercept = cost_3back_subj_mean_sd$cost_3back_exclude_upper),
+             color = "red") + 
+  geom_vline(aes(xintercept = cost_3back_subj_mean_sd$cost_3back_exclude_lower),
+             color = "red") + 
+  labs(title = "Average cognitive effort cost per individual",
+       subtitle = "3*SD away from the mean",
+       y = "Number of participants",
+       x = "Effort cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14))
+
+ggplot(data = cost_travel_subj %>%
+         filter(param_name == "cost_large")) +
+  geom_histogram(aes(mean), 
+                 bins = 100) + 
+  geom_vline(aes(xintercept = cost_large_subj_mean_sd$cost_large_exclude_upper),
+             color = "red") + 
+  geom_vline(aes(xintercept = cost_large_subj_mean_sd$cost_large_exclude_lower),
+             color = "red") + 
+  labs(title = "Average physical effort cost per individual",
+       subtitle = "3*SD away from the mean",
+       y = "Number of participants",
+       x = "Effort cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "black") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14))
+```
+
+
+
+```{r}
+
+cost_travel_corr_subj <- cost_travel_subj %>%
+  filter(param_name == "cost_3back" | 
+                param_name == "cost_large") %>%
+  select(subjectID, param_name, mean) %>%
+  pivot_wider(names_from = param_name, values_from = mean)
+
+cost_max <- max(max(cost_travel_corr_subj$cost_large), max(cost_travel_corr_subj$cost_3back))
+cost_min <- min(min(cost_travel_corr_subj$cost_large), min(cost_travel_corr_subj$cost_3back))
+
+
+ggplot(data = cost_travel_corr_subj, 
+       aes(x = cost_3back, 
+           y = cost_large)) + 
+  geom_point() + 
+  labs(title = "Average effort cost per individual",
+       y = "Physical effort cost (apples)",
+       x = "Cognitive effort cost (apples)") + 
+  geom_vline(aes(xintercept = 0), 
+             color = "grey70") + 
+  geom_hline(aes(yintercept = 0), 
+           color = "grey70") + 
+  theme(text = element_text(size = 14),
+        axis.text = element_text(size = 14)) + 
+    coord_fixed(xlim = c(cost_min, cost_max),
+                  ylim = c(cost_min, cost_max))
+
+#+ 
+  # coord_cartesian(xlim = c(cost_min, cost_max),
+  #                 ylim = c(cost_min, cost_max)) + 
+  # coord_fixed(xlim = c(cost_min, cost_max),
+  # #                 ylim = c(cost_min, cost_max))
+  # coord_fixed(xlim = c(cost_min, 200),
+  #                 ylim = c(cost_min, 200))
+
+```
+
+
+
